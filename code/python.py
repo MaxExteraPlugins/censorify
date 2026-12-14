@@ -2,11 +2,12 @@
 __id__ = "censorify"
 __name__ = "Censorify"
 __description__ = "Locally replaces profanity with selected characters in all messages."
-__version__ = "1.6.4"
+__version__ = "1.6.5"
 __min_version__ = "12.10.6"
 __author__ = "@itNotMax - @MaxExteraPlugins"
 __icon__ = "MaxExteraPluginsStickers/15"
 
+import functools
 import re
 from typing import List, Any
 from base_plugin import BasePlugin, MethodHook
@@ -14,7 +15,7 @@ from hook_utils import find_class, set_private_field
 from ui.settings import Header, Selector, Input, Divider, EditText
 
 _PATTERNS = [
-    r"(?:(?:за|на|вы|по|пере|при|у|под|от|об|с|в|раз|рас|про|из|ис|до|не|бес|без|вз|недо)?[её]б(?:а(?:т(?:ь(?:ся)?)?|н\w*|л\w*|ш\w*|щ\w*)?|у[чтн]\w*|[её][тш]\w*|и\w*|л\w*|н\w*|ут\w*|ок|ка|ке|ки|ку|ств\w*|ущ\w*|ач\w*|ал\w*|ну\w*|[её]ж\w*|ист\w*)?)",
+    r"(?:(?:за|на|вы|по|пере|при|у|под|от|об|с|раз|рас|про|из|ис|до|не|бес|без|вз|недо)?[её]б(?:а(?:т(?:ь(?:ся)?)?|н\w*|л\w*|ш\w*|щ\w*)?|у[чтн]\w*|[её][тш]\w*|и\w*|л\w*|н\w*|ут\w*|ок|ка|ке|ки|ку|ств\w*|ущ\w*|ач\w*|ал\w*|ну\w*|[её]ж\w*|ист\w*)?)",
     r"[хx][уy][ёеeийяюалонтсьвщж]\w*",
     r"[хx][уy][йj]\w*",
     r"(?:(?:за|на|вы|по|при|у|под|от|об|с|в|раз|рас|про|из|до|не)?[хx][уy](?:[ёеeийяюалонтсьвщж]\w*|[йj]\w*))",
@@ -26,7 +27,7 @@ _PATTERNS = [
     r"(?:(?:за|вы|от|на|по|при|под|не)?[сs][уy][чc](?:[аиьеёкйю]\w*|онок\w*|ар\w*)?)",
     r"[гg][аa][нn][дd][оo][нn]\w*",
     r"(?:(?:за|на|по|от|вы|про|при|под|об|у)?[дd][рpr][оo][чc](?:[иеёаул]\w*|к\w*|ил\w*)?)",
-    r"[мm][аa][нn][дd][аaоуыеёюя]\w*",
+    r"[мm][аa][нn][дd](?!арин|ат\b|ат[ауоеы]|ала|алу|алой)[аaоуыеёюя]\w*",
     r"(?:(?:за|на|по|от|про)?[шщ][лl][юy][хx]\w*)",
     r"(?:(?:за|от|на|вы|по|пере|у|про|при|под|об)?[тt][рpr][аa][хx](?:[аеёиоуыьюян]\w*)?)",
     r"[зz][аa][лl][уy][пp]\w*",
@@ -44,7 +45,7 @@ _PATTERNS = [
     r"[зz][аa][ёеe][бb6]\w*",
     r"[оo][тt][ъь]?[ёеe][бb6]\w*",
     r"[уy][ёеe][бb6]\w*",
-    r"[вv][ъь]?[ёеe][бb6]\w*",
+    r"[вv][ъь][ёеe][бb6]\w*",
     r"[нn][аa][ёеe][бb6]\w*",
     r"[пp][оo][ёеe][бb6]\w*",
     r"[рpr][аa][зz][ъь]?[ёеe][бb6]\w*",
@@ -89,7 +90,7 @@ _PATTERNS = [
     r"сука\w*",
     r"суки\w*",
     r"сукин\w*",
-    r"бля(?:дь|ть|ди|дин\w*|дск\w*|дств\w*|дов\w*|дищ\w*|дух\w*|дёж\w*|дун\w*|ха\w*|)",
+    r"бля(?:дь|ть|ди|дин\w*|дск\w*|дств\w*|дов\w*|дищ\w*|дух\w*|дёж\w*|дун\w*|ха\w*)?",
     r"ебл[аоиыу]\w*",
     r"[ёе]бл[аоиыу]\w*",
     r"[пp][иi][зz][дd](?:ат\w*|ец\w*|ан\w*|ёж\w*|юк\w*|юл\w*|як\w*|ос\w*|ош\w*)",
@@ -150,16 +151,15 @@ _cfg_char = "#"
 _cfg_phrase = "[censored]"
 _custom_re = None
 _custom_words_cache = ""
-_cache = {}
-_CACHE_MAX = 4096
 
 
 def _clear_cache():
-    _cache.clear()
+    _censor_cached.cache_clear()
 
 
 def _rebuild_custom_re(raw):
     global _custom_re, _custom_words_cache
+    raw = raw or ""
     if raw == _custom_words_cache:
         return
     _custom_words_cache = raw
@@ -176,65 +176,95 @@ def _rebuild_custom_re(raw):
     )
 
 
+def _find_match_spans(s):
+    if not s or not any(ch.isalpha() for ch in s):
+        return None
+    n = s.lower().translate(_LEET_TABLE)
+    all_matches = list(_RE.finditer(n))
+    cre = _custom_re
+    if cre is not None:
+        all_matches.extend(cre.finditer(n))
+    if not all_matches:
+        return None
+    all_matches.sort(key=lambda m: (m.start(), -(m.end() - m.start())))
+    spans = []
+    last_end = -1
+    slen = len(s)
+    for m in all_matches:
+        start = m.start()
+        end = min(m.end(), slen)
+        if start < last_end or start >= end:
+            continue
+        spans.append((start, end))
+        last_end = end
+    return spans or None
+
+
+@functools.lru_cache(maxsize=4096)
+def _censor_cached(s, mode, char, phrase, custom_sig):
+    spans = _find_match_spans(s)
+    if not spans:
+        return s
+    out = list(s)
+    for start, end in spans:
+        if mode == 0:
+            for i in range(start, end):
+                if out[i] not in (' ', '\n', '\t'):
+                    out[i] = char
+        else:
+            for i in range(start, end):
+                out[i] = None
+            out[start] = phrase
+    return ''.join(ch for ch in out if ch is not None)
+
+
 def _censor(text):
     if not text:
         return text
     s = str(text)
-
-    cached = _cache.get(s)
-    if cached is not None:
-        return cached
-
-    n = s.lower().translate(_LEET_TABLE)
-
-    all_matches = list(_RE.finditer(n))
-    if _custom_re is not None:
-        all_matches.extend(_custom_re.finditer(n))
-
-    if not all_matches:
-        if len(_cache) >= _CACHE_MAX:
-            _cache.clear()
-        _cache[s] = s
+    if not any(ch.isalpha() for ch in s):
         return s
-
-    out = list(s)
-    all_matches.sort(key=lambda m: m.start())
-    used = set()
-
-    for m in all_matches:
-        start = m.start()
-        end = min(m.end(), len(out))
-        if start in used:
-            continue
-        if _cfg_mode == 0:
-            for i in range(start, end):
-                if i not in used and out[i] not in (' ', '\n', '\t'):
-                    out[i] = _cfg_char
-                used.add(i)
-        else:
-            for i in range(start, end):
-                out[i] = None
-                used.add(i)
-            out[start] = _cfg_phrase
-
-    result = ''.join(ch for ch in out if ch is not None)
-
-    if len(_cache) >= _CACHE_MAX:
-        _cache.clear()
-    _cache[s] = result
-    return result
+    return _censor_cached(s, _cfg_mode, _cfg_char, _cfg_phrase, _custom_words_cache)
 
 
 def _apply(obj, *fields):
+    text_changed = False
     for f in fields:
         try:
             val = getattr(obj, f, None)
             if val is None:
                 continue
             s = str(val)
-            c = _censor(s)
-            if c != s:
-                set_private_field(obj, f, c)
+            if not s or not any(ch.isalpha() for ch in s):
+                continue
+            spans = _find_match_spans(s)
+            if not spans:
+                continue
+            # Preserve spans (links, bold, custom emoji) when val is a mutable SpannableStringBuilder
+            if hasattr(val, "replace") and hasattr(val, "length"):
+                mode = _cfg_mode
+                char = _cfg_char
+                phrase = _cfg_phrase
+                for start, end in reversed(spans):
+                    if mode == 0:
+                        repl = ''.join(ch if ch in (' ', '\n', '\t') else char for ch in s[start:end])
+                    else:
+                        repl = phrase
+                    val.replace(start, end, repl)
+                if f == 'messageText':
+                    text_changed = True
+            else:
+                c = _censor(s)
+                if c != s:
+                    set_private_field(obj, f, c)
+                    if f == 'messageText':
+                        text_changed = True
+        except Exception:
+            pass
+    if text_changed:
+        try:
+            if getattr(obj, "textLayoutBlocks", None) is not None and hasattr(obj, "resetLayout"):
+                obj.resetLayout()
         except Exception:
             pass
 
@@ -345,12 +375,27 @@ class AuthorChannelHelper:
 
     def on_event(self, event_type):
         try:
+            if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                return
             name = str(event_type).upper()
             if name.endswith("START") or name.endswith("RESUME"):
-                if self.is_subscribed() and not self.plugin.get_setting("was_subscribed", False):
-                    self.plugin.set_setting("was_subscribed", True)
-                    self._dismiss_active_dialog()
-                    self._notify_subscribed()
+                def _bg_check():
+                    try:
+                        if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                            return
+                        if self.is_subscribed():
+                            def _ui_done():
+                                if self._stopped:
+                                    return
+                                self.plugin.set_setting("was_subscribed", True)
+                                self._dismiss_active_dialog()
+                                self._notify_subscribed()
+                            from android_utils import run_on_ui_thread
+                            run_on_ui_thread(_ui_done)
+                    except Exception:
+                        pass
+                from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+                run_on_queue(_bg_check, EXTERNAL_NETWORK_QUEUE)
         except Exception:
             pass
 
@@ -375,19 +420,28 @@ class AuthorChannelHelper:
     def _load_remote_links_async(self):
         def worker():
             try:
-                import urllib.request, json
+                if self._stopped:
+                    return
+                import time, urllib.request, json
+                now = int(time.time())
+                last_ts = int(self.plugin.get_setting("remote_links_cache_ts", 0) or 0)
+                if now - last_ts < 21600 and self.plugin.get_setting("remote_links_cache", None):
+                    if not int(self.plugin.get_setting("resolved_channel_id", 0) or 0):
+                        links = self._get_links()
+                        self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
+                    return
                 req = urllib.request.Request(self.CONFIG_URL, headers={"User-Agent": "MaxExteraPlugins"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
+                    if resp.status == 200 and not self._stopped:
                         data = json.loads(resp.read().decode("utf-8"))
                         if isinstance(data, dict):
                             self.plugin.set_setting("remote_links_cache", json.dumps(data))
+                            self.plugin.set_setting("remote_links_cache_ts", now)
                             self._resolve_channel_in_telegram(data.get("channel_username", "MaxExteraPlugins"))
             except Exception:
                 pass
-        import threading
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(worker, EXTERNAL_NETWORK_QUEUE)
 
     def _open_url(self, url: str, view=None):
         try:
@@ -410,30 +464,34 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
-            clean_user = username.lstrip("@")
+            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from client_utils import RequestCallback
+            clean_user = str(username or "").lstrip("@")
+            if not clean_user:
+                return
             acc = int(UserConfig.selectedAccount)
             mc = MessagesController.getInstance(acc)
             if not mc: return
             req = TLRPC.TL_contacts_resolveUsername()
             req.username = clean_user
             helper_ref = self
-            class Delegate(RequestDelegate):
-                def run(self, response, error):
-                    if error is None and response is not None:
-                        chats = getattr(response, "chats", None)
-                        if chats is not None and chats.size() > 0:
-                            for a in range(UserConfig.MAX_ACCOUNT_COUNT):
-                                try:
-                                    if UserConfig.getInstance(a).isClientActivated():
-                                        MessagesController.getInstance(a).putChats(chats, False)
-                                except Exception:
-                                    pass
-                            c = chats.get(0)
-                            cid = getattr(c, "id", 0)
-                            if cid > 0:
-                                helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
-            ConnectionsManager.getInstance(acc).sendRequest(req, Delegate())
+            def _on_resolved(response, error):
+                try:
+                    if helper_ref._stopped or error is not None or response is None:
+                        return
+                    chats = getattr(response, "chats", None)
+                    if chats is not None and chats.size() > 0:
+                        try:
+                            MessagesController.getInstance(acc).putChats(chats, False)
+                        except Exception:
+                            pass
+                        c = chats.get(0)
+                        cid = getattr(c, "id", 0)
+                        if cid > 0:
+                            helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
+                except Exception:
+                    pass
+            ConnectionsManager.getInstance(acc).sendRequest(req, RequestCallback(_on_resolved, acc))
         except Exception:
             pass
 
@@ -489,7 +547,7 @@ class AuthorChannelHelper:
                             d_chan = getattr(mc, "dialogsChannelsOnly", None)
                             if d_chan is not None and d_chan.size() > 0:
                                 dialog_lists.append(d_chan)
-                            d_all = getattr(mc, "allDialogs", None)
+                            d_all = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else getattr(mc, "allDialogs", None)
                             if d_all is not None and d_all.size() > 0:
                                 dialog_lists.append(d_all)
 
@@ -552,25 +610,7 @@ class AuthorChannelHelper:
                                     except Exception:
                                         pass
 
-                                try:
-                                    cur = db.queryFinalized("SELECT uid, name FROM chats WHERE LOWER(name) LIKE ?", ["%" + target + "%"])
-                                    if cur is not None:
-                                        while cur.next():
-                                            c_id = cur.longValue(0)
-                                            if c_id > 0:
-                                                if not saved_cid:
-                                                    saved_cid = int(c_id)
-                                                    self.plugin.set_setting("resolved_channel_id", saved_cid)
-                                                cur_d = db.queryFinalized("SELECT did FROM dialogs WHERE did = ?", [JLong(-c_id)])
-                                                if cur_d is not None:
-                                                    in_dlg = bool(cur_d.next())
-                                                    cur_d.dispose()
-                                                    if in_dlg:
-                                                        cur.dispose()
-                                                        return True
-                                        cur.dispose()
-                                except Exception:
-                                    pass
+                                pass
                         except Exception:
                             pass
                 except Exception:
@@ -651,26 +691,8 @@ class AuthorChannelHelper:
             res.extend(author_items)
             res.append(Divider())
 
-        cleaned_items = []
         if original_items:
-            skipping_info = False
-            for item in original_items:
-                item_cls = type(item).__name__
-                if item_cls == "Header":
-                    txt = str(getattr(item, "text", "") or getattr(item, "title", "") or "").lower()
-                    if "информ" in txt or "inform" in txt:
-                        skipping_info = True
-                        continue
-                    else:
-                        skipping_info = False
-                elif skipping_info and item_cls == "Divider":
-                    skipping_info = False
-                    continue
-
-                if not skipping_info:
-                    cleaned_items.append(item)
-
-        res.extend(cleaned_items)
+            res.extend(original_items)
         return res
 
     def _dismiss_active_dialog(self):
@@ -684,7 +706,8 @@ class AuthorChannelHelper:
     def _is_dialog_active(self) -> bool:
         try:
             if self._active_dialog is not None:
-                return bool(self._active_dialog.isShowing())
+                dlg = self._active_dialog.get_dialog() if hasattr(self._active_dialog, "get_dialog") else self._active_dialog
+                return bool(dlg is not None and dlg.isShowing())
         except Exception:
             pass
         return False
@@ -699,7 +722,7 @@ class AuthorChannelHelper:
     def _check_initial_subscription_flow(self):
         def flow():
             try:
-                if self.plugin.get_setting("never_show_sub_prompt", False):
+                if self._stopped or self.plugin.get_setting("never_show_sub_prompt", False):
                     return
 
                 current_ver = str(getattr(self.plugin, "__version__", globals().get("__version__", "1.0.0")) or "1.0.0")
@@ -714,11 +737,12 @@ class AuthorChannelHelper:
                     self.plugin.set_setting("was_subscribed", True)
                     return
 
-                self._show_subscription_prompt(current_ver)
+                if not self._stopped:
+                    self._show_subscription_prompt(current_ver)
             except Exception:
                 pass
-        from android_utils import run_on_ui_thread
-        run_on_ui_thread(flow, 1500)
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(flow, EXTERNAL_NETWORK_QUEUE, 1500)
 
     def _create_card_content(self, act, title_text, message_text):
         try:
@@ -726,7 +750,6 @@ class AuthorChannelHelper:
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
             from org.telegram.ui.ActionBar import Theme
-            from client_utils import create_sticker_drawable
 
             dp = AndroidUtilities.dp
 
@@ -738,7 +761,10 @@ class AuthorChannelHelper:
             sticker_drawable = None
             if self.icon_sticker:
                 try:
-                    sticker_drawable = create_sticker_drawable(self.icon_sticker, dp(120), dp(120))
+                    import client_utils as _cu
+                    _csd_fn = getattr(_cu, "create_sticker_drawable", None)
+                    if callable(_csd_fn):
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
                 except Exception:
                     pass
 
@@ -779,7 +805,7 @@ class AuthorChannelHelper:
     def _show_subscription_prompt(self, current_ver: str):
         def show():
             try:
-                if self._is_dialog_active(): return
+                if self._stopped or self._is_dialog_active(): return
                 from client_utils import get_last_fragment
                 frag = get_last_fragment()
                 if not frag: return
@@ -861,7 +887,21 @@ class CensorifyPlugin(BasePlugin):
             except Exception:
                 java_cls = cls
 
-            self.hook_all_constructors(java_cls, _CtorHook())
+            # Hook only the canonical constructor(s) with max param count (others delegate via this(...))
+            ctor_hook = _CtorHook()
+            hooked_canonical = False
+            try:
+                ctors = java_cls.getDeclaredConstructors()
+                if ctors and len(ctors) > 0:
+                    max_argc = max(len(c.getParameterTypes()) for c in ctors)
+                    for c in ctors:
+                        if len(c.getParameterTypes()) == max_argc:
+                            self.hook_method(c, ctor_hook)
+                            hooked_canonical = True
+            except Exception:
+                hooked_canonical = False
+            if not hooked_canonical:
+                self.hook_all_constructors(java_cls, ctor_hook)
 
             tu = _TextUpdateHook()
             for method in ("applyNewText", "updateMessageText", "updateTranslation", "generateCaption"):
@@ -894,8 +934,11 @@ class CensorifyPlugin(BasePlugin):
             pass
 
     def on_plugin_unload(self):
+        global _custom_re, _custom_words_cache
         if hasattr(self, "_author_helper"):
             self._author_helper.on_unload()
+        _custom_re = None
+        _custom_words_cache = ""
         _clear_cache()
 
     def _on_mode_change(self, new_index: int):
@@ -977,13 +1020,8 @@ class CensorifyPlugin(BasePlugin):
                 default="",
                 multiline=True,
                 max_length=5000,
+                on_change=self._on_custom_words_change,
             ),
         ])
-
-        if hasattr(self, "_author_helper"):
-
-
-            return self._author_helper.prepend_settings(items)
-
 
         return items
